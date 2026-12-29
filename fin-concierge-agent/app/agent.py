@@ -21,6 +21,7 @@ from google.adk.tools import BaseTool, ToolContext
 from google.genai import types
 from pydantic import BaseModel
 
+from app.logger import log_tool_intent, log_tool_outcome
 from app.tools import (
     SpendingRequest,
     SpendingResponse,
@@ -46,6 +47,8 @@ __all__ = [
     "transfer_agent",
     "root_agent",
     "app",
+    "guardrail_before_tool",
+    "dump_model_after_tool",
 ]
 
 MODEL = "gemini-3.8-flash"
@@ -54,7 +57,36 @@ MODEL = "gemini-3.8-flash"
 async def dump_model_after_tool(
     tool: BaseTool, args: dict, tool_context: ToolContext, tool_response: Any
 ) -> dict | None:
-    """Normalizes Pydantic model tool responses into standard dicts for downstream consumers."""
+    """Normalizes Pydantic model tool responses into standard dicts and logs outcome."""
+    agent_name = getattr(tool_context, "agent_name", None) or "agent"
+    session_id = getattr(tool_context, "session_id", None)
+
+    outcome = "completed"
+    error_msg = None
+    if isinstance(tool_response, dict):
+        status = tool_response.get("status")
+        if status in ("error", "failed"):
+            outcome = "error"
+            error_msg = tool_response.get("message")
+        elif status == "requires_confirmation":
+            outcome = "requires_confirmation"
+    elif isinstance(tool_response, BaseModel):
+        status = getattr(tool_response, "status", None)
+        if status in ("error", "failed"):
+            outcome = "error"
+            error_msg = getattr(tool_response, "message", None)
+        elif status == "requires_confirmation":
+            outcome = "requires_confirmation"
+
+    log_tool_outcome(
+        tool.name,
+        outcome=outcome,
+        result=tool_response,
+        error=error_msg,
+        agent_name=agent_name,
+        session_id=session_id,
+    )
+
     if isinstance(tool_response, BaseModel):
         return tool_response.model_dump()
     return None
@@ -63,7 +95,11 @@ async def dump_model_after_tool(
 async def guardrail_before_tool(
     tool: BaseTool, args: dict, tool_context: ToolContext
 ) -> dict | None:
-    """Runtime guardrail callback verifying transfer requests before tool execution."""
+    """Runtime guardrail and pre-execution logging hook capturing tool Intent."""
+    agent_name = getattr(tool_context, "agent_name", None) or "agent"
+    session_id = getattr(tool_context, "session_id", None)
+    log_tool_intent(tool.name, args, agent_name=agent_name, session_id=session_id)
+
     if tool.name == "transfer_funds":
         req_data = args.get("request", args)
         if isinstance(req_data, dict):
@@ -71,12 +107,30 @@ async def guardrail_before_tool(
                 req = TransferRequest(**req_data)
                 valid, msg = validate_transfer_request(req)
                 if not valid:
-                    return {
+                    err_resp = {
                         "status": "error",
                         "message": f"Guardrail validation failed: {msg}",
                     }
+                    log_tool_outcome(
+                        tool.name,
+                        outcome="error",
+                        error=msg,
+                        result=err_resp,
+                        agent_name=agent_name,
+                        session_id=session_id,
+                    )
+                    return err_resp
             except Exception as e:
-                return {"status": "error", "message": f"Invalid transfer request: {e}"}
+                err_resp = {"status": "error", "message": f"Invalid transfer request: {e}"}
+                log_tool_outcome(
+                    tool.name,
+                    outcome="error",
+                    error=str(e),
+                    result=err_resp,
+                    agent_name=agent_name,
+                    session_id=session_id,
+                )
+                return err_resp
     return None
 
 
@@ -102,6 +156,7 @@ spending_agent = Agent(
         "- Privacy & PII protection: Always mask sensitive financial identifiers, displaying only the last 4 digits (e.g., ****1234)."
     ),
     tools=[analyze_spending],
+    before_tool_callback=guardrail_before_tool,
     after_tool_callback=dump_model_after_tool,
 )
 

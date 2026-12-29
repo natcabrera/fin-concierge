@@ -20,6 +20,8 @@ from typing import Any, Dict
 from google.adk.tools import FunctionTool
 from pydantic import BaseModel, Field
 
+from app.logger import log_tool_intent, log_tool_outcome
+
 
 # ---------------------------------------------------------------------------
 # Pydantic Schemas for Tool Inputs and Outputs
@@ -180,6 +182,9 @@ def analyze_spending(
     Returns:
         A typed SpendingResponse with total spent, budget limits, status, and transactions.
     """
+    input_data = request or kwargs
+    log_tool_intent("analyze_spending", input_data, agent_name="spending_agent")
+
     if request is None:
         request = SpendingRequest(**kwargs)
     elif isinstance(request, dict):
@@ -188,7 +193,7 @@ def analyze_spending(
     category = request.category
     month = request.month
 
-    return SpendingResponse(
+    response = SpendingResponse(
         category=category,
         month=month,
         total_spent=345.50,
@@ -201,6 +206,8 @@ def analyze_spending(
             Transaction(date=f"{month} 22", merchant=f"{category.title()} Vendor C", amount=140.00),
         ],
     )
+    log_tool_outcome("analyze_spending", outcome="completed", result=response, agent_name="spending_agent")
+    return response
 
 
 def transfer_funds(
@@ -216,6 +223,9 @@ def transfer_funds(
     Returns:
         A typed TransferResponse with the operation status and message.
     """
+    input_data = request or kwargs
+    log_tool_intent("transfer_funds", input_data, agent_name="transfer_agent")
+
     if request is None:
         request = TransferRequest(**kwargs)
     elif isinstance(request, dict):
@@ -224,31 +234,37 @@ def transfer_funds(
     # Runtime programmatic guardrail validation
     is_valid, guardrail_error = validate_transfer_request(request)
     if not is_valid:
-        return TransferResponse(
+        resp = TransferResponse(
             status="error",
             message=f"Guardrail validation failed: {guardrail_error}",
             source_account=request.source_account,
             destination_account=request.destination_account,
             amount=request.amount,
         )
+        log_tool_outcome("transfer_funds", outcome="error", error=guardrail_error, result=resp, agent_name="transfer_agent")
+        return resp
 
     # Human-in-the-Loop check: amounts > $500 require human confirmation
     if request.amount > 500.0 and not request.human_approved:
-        return TransferResponse(
+        resp = TransferResponse(
             status="requires_confirmation",
             message=f"Transfers over $500 require human approval. Please confirm transfer of ${request.amount}.",
             source_account=request.source_account,
             destination_account=request.destination_account,
             amount=request.amount,
         )
+        log_tool_outcome("transfer_funds", outcome="requires_confirmation", result=resp, agent_name="transfer_agent")
+        return resp
 
-    return TransferResponse(
+    resp = TransferResponse(
         status="completed",
         message=f"Successfully transferred ${request.amount} from {request.source_account} to {request.destination_account}.",
         source_account=request.source_account,
         destination_account=request.destination_account,
         amount=request.amount,
     )
+    log_tool_outcome("transfer_funds", outcome="completed", result=resp, agent_name="transfer_agent")
+    return resp
 
 
 # ---------------------------------------------------------------------------
