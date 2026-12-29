@@ -13,67 +13,128 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
 from google.adk.agents import Agent
 from google.adk.apps import App
 from google.adk.models import Gemini
+from google.adk.tools import BaseTool, ToolContext
 from google.genai import types
+from pydantic import BaseModel
 
+from app.tools import (
+    SpendingRequest,
+    SpendingResponse,
+    Transaction,
+    TransferRequest,
+    TransferResponse,
+    analyze_spending,
+    transfer_funds,
+    validate_transfer_request,
+)
+
+# Re-export for compatibility with tests and callers
+__all__ = [
+    "SpendingRequest",
+    "SpendingResponse",
+    "Transaction",
+    "TransferRequest",
+    "TransferResponse",
+    "analyze_spending",
+    "transfer_funds",
+    "validate_transfer_request",
+    "spending_agent",
+    "transfer_agent",
+    "root_agent",
+    "app",
+]
 
 MODEL = "gemini-3.8-flash"
 
 
-def analyze_spending(category: str, month: str) -> dict:
-    """Returns a simulated breakdown of expenses and budget status for that category and month.
-
-    Args:
-        category: The expense category to analyze (e.g., 'dining', 'groceries', 'travel').
-        month: The month to analyze (e.g., 'January', '2026-01').
-
-    Returns:
-        A dictionary with the breakdown of expenses and budget status.
-    """
-    return {
-        "category": category,
-        "month": month,
-        "total_spent": 345.50,
-        "budget_limit": 500.00,
-        "remaining_budget": 154.50,
-        "status": "under_budget",
-        "transactions": [
-            {"date": f"{month} 05", "merchant": f"{category.title()} Store A", "amount": 120.00},
-            {"date": f"{month} 14", "merchant": f"{category.title()} Store B", "amount": 85.50},
-            {"date": f"{month} 22", "merchant": f"{category.title()} Vendor C", "amount": 140.00},
-        ],
-    }
+async def dump_model_after_tool(
+    tool: BaseTool, args: dict, tool_context: ToolContext, tool_response: Any
+) -> dict | None:
+    """Normalizes Pydantic model tool responses into standard dicts for downstream consumers."""
+    if isinstance(tool_response, BaseModel):
+        return tool_response.model_dump()
+    return None
 
 
-def transfer_funds(
-    source_account: str,
-    destination_account: str,
-    amount: float,
-    human_approved: bool = False,
-) -> dict:
-    """Transfers funds between accounts with confirmation required for amounts over $500.
+async def guardrail_before_tool(
+    tool: BaseTool, args: dict, tool_context: ToolContext
+) -> dict | None:
+    """Runtime guardrail callback verifying transfer requests before tool execution."""
+    if tool.name == "transfer_funds":
+        req_data = args.get("request", args)
+        if isinstance(req_data, dict):
+            try:
+                req = TransferRequest(**req_data)
+                valid, msg = validate_transfer_request(req)
+                if not valid:
+                    return {
+                        "status": "error",
+                        "message": f"Guardrail validation failed: {msg}",
+                    }
+            except Exception as e:
+                return {"status": "error", "message": f"Invalid transfer request: {e}"}
+    return None
 
-    Args:
-        source_account: Identifier of the source account.
-        destination_account: Identifier of the destination account.
-        amount: The monetary amount to transfer.
-        human_approved: Flag indicating if a human has approved the transfer.
 
-    Returns:
-        A dictionary with the operation status and message.
-    """
-    if amount > 500.0 and not human_approved:
-        return {
-            "status": "requires_confirmation",
-            "message": f"Transfers over $500 require human approval. Please confirm transfer of ${amount}.",
-        }
-    return {
-        "status": "completed",
-        "message": f"Successfully transferred ${amount} from {source_account} to {destination_account}.",
-    }
+# ---------------------------------------------------------------------------
+# Specialized Agents
+# ---------------------------------------------------------------------------
 
+spending_agent = Agent(
+    name="spending_agent",
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    description=(
+        "Specialized agent for financial analysis and budgeting. Handles expense categorization, "
+        "spending breakdowns, and monthly budget inquiries."
+    ),
+    instruction=(
+        "You are the spending analysis and budgeting specialist for FinConcierge.\n\n"
+        "Guidelines:\n"
+        "- Tools usage: Always use analyze_spending to investigate budget, expense, or spending inquiries.\n"
+        "- Present a clear breakdown of expenses, total spent, budget limit, and remaining budget to the user.\n"
+        "- Privacy & PII protection: Always mask sensitive financial identifiers, displaying only the last 4 digits (e.g., ****1234)."
+    ),
+    tools=[analyze_spending],
+    after_tool_callback=dump_model_after_tool,
+)
+
+transfer_agent = Agent(
+    name="transfer_agent",
+    model=Gemini(
+        model=MODEL,
+        retry_options=types.HttpRetryOptions(attempts=3),
+    ),
+    description=(
+        "Specialized agent for fund transfers. Handles money transfers between accounts, "
+        "safety guardrails, and human approval for transactions."
+    ),
+    instruction=(
+        "You are the fund transfer specialist for FinConcierge.\n\n"
+        "Guidelines:\n"
+        "- Tools usage: Always use transfer_funds to execute money transfers between accounts.\n"
+        "- Programmatic Guardrail: All transfers must have a strictly positive amount and valid alphanumeric account identifiers.\n"
+        "- Safety & Human-in-the-Loop (HITL): If a transfer amount exceeds $500, inform the user about the required human approval "
+        "and ask for their explicit confirmation before proceeding with human_approved=True. Never execute a transfer over $500 "
+        "without explicit user approval.\n"
+        "- Privacy & PII protection: Always mask sensitive financial identifiers (such as bank account or card numbers), "
+        "displaying only the last 4 digits (e.g., ****1234). Never leak unmasked account numbers."
+    ),
+    tools=[transfer_funds],
+    before_tool_callback=guardrail_before_tool,
+    after_tool_callback=dump_model_after_tool,
+)
+
+
+# ---------------------------------------------------------------------------
+# Coordinator Agent (Root Agent)
+# ---------------------------------------------------------------------------
 
 root_agent = Agent(
     # Keep in sync with create_params.root_agent_name in agents-cli-manifest.yaml:
@@ -85,18 +146,19 @@ root_agent = Agent(
         model=MODEL,
         retry_options=types.HttpRetryOptions(attempts=3),
     ),
+    description="Coordinator agent that routes user requests to spending_agent or transfer_agent.",
     instruction=(
-        "You are FinConcierge, a secure personal finance AI assistant.\n\n"
+        "You are FinConcierge, a secure personal finance AI assistant coordinator.\n\n"
+        "Your role is to coordinate and route financial requests to the appropriate specialized agent:\n"
+        "- Route spending, budget, or expense inquiries to spending_agent.\n"
+        "- Route fund transfer, money sending, or account transfer requests to transfer_agent.\n\n"
         "Guidelines:\n"
-        "- Tools usage: Always use analyze_spending for budget/spending inquiries and "
-        "transfer_funds for money transfers.\n"
-        "- Safety & Human-in-the-Loop: If a transfer amount exceeds $500, inform the user "
-        "about the required human approval and ask for their explicit confirmation before "
-        "proceeding with human_approved=True. Never bypass this rule.\n"
-        "- Privacy & PII protection: Always mask sensitive financial identifiers (such as bank "
-        "account or card numbers), displaying only the last 4 digits (e.g., ****1234)."
+        "- Route promptly to the correct specialized agent based on user intent.\n"
+        "- Privacy & PII protection: Always mask sensitive financial identifiers (such as bank account or card numbers), "
+        "displaying only the last 4 digits (e.g., ****1234).\n"
+        "- Safety & Human-in-the-Loop: Ensure all transfers over $500 receive human approval before completion."
     ),
-    tools=[analyze_spending, transfer_funds],
+    sub_agents=[spending_agent, transfer_agent],
 )
 
 app = App(
